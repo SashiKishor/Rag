@@ -6,8 +6,8 @@ import jwt
 from dotenv import load_dotenv
 
 # Locate and load the .env file
-env_path = Path(__file__).resolve().parent / ".env"
-load_dotenv(dotenv_path=env_path)
+
+load_dotenv()
 
 # JWT Configuration strictly loaded from environment variables
 SECRET_KEY = os.getenv("SECRET_KEY")

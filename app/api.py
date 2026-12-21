@@ -1,28 +1,21 @@
-#jwt for auth and authorization(optinal-used for session tracing in langfuse)
-import jwt
-
-#fastapi imports
-from fastapi import FastAPI, Depends, HTTPException, status, Request
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import JSONResponse
-#session id for tracing in langfuse
 import uuid
-
 import os
 import logging
-import sys
-from pathlib import Path
 import asyncio
 from functools import lru_cache
 
-#Custom Exception
+import jwt
+from fastapi import FastAPI, Depends, HTTPException, status, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.responses import JSONResponse
+
+# Custom Exception
 from app.custom_exception import GuardrailTripException
 
 from security.Pii_Redactor import PIIRedactor
-from rag.chain import generate_answer
+from security.llam import PromptGuard
 
 from app.models import User, Token, TokenData, AskRequest, AskResponse
-
 from app.jwt_utils import (
     verify_password,
     create_access_token,
@@ -35,76 +28,59 @@ from app.database import (
 
 logger = logging.getLogger(__name__)
 
-# Initialize FastAPI application 
-app = FastAPI()
+# Initialize FastAPI application
+app = FastAPI(title="Northbridge Bank RM Assistant", version="1.0.0")
 
-# 1. Handles guardrail blocks (NeMo / Llama Guard)
+
+# 1. Handles guardrail blocks (Llama Guard / Prompt Injection)
+@app.exception_handler(GuardrailTripException)
 async def guardrail_handler(request: Request, exc: GuardrailTripException):
     return JSONResponse(
         status_code=200,
-        content={"success": False, "error_code": "GUARDRAIL_TRIP", "message": str(exc)}
+        content={"success": False, "error_code": "GUARDRAIL_TRIP", "message": str(exc)},
     )
 
-# 2. Handles LLM / Chroma timeouts
+
+# 2. Handles LLM / service timeouts
 @app.exception_handler(asyncio.TimeoutError)
 async def timeout_handler(request: Request, exc: asyncio.TimeoutError):
     return JSONResponse(
         status_code=504,
-        content={"success": False, "error_code": "TIMEOUT", "message": "Request timed out. Please try again."}
+        content={"success": False, "error_code": "TIMEOUT", "message": "Request timed out. Please try again."},
     )
 
-# 3. Catch-all safety net (prevents any raw 500 crash from leaking)
+
+# 3. Catch-all safety net (prevents unhandled 500 crashes from leaking)
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled server error: %s", exc)
     return JSONResponse(
         status_code=500,
-        content={"success": False, "error_code": "INTERNAL_ERROR", "message": "Something went wrong. Please contact support."}
+        content={"success": False, "error_code": "INTERNAL_ERROR", "message": "Something went wrong. Please contact support."},
     )
 
-# Cached singleton dependency: lazily initialized on first request
+
+# Cached singleton dependencies: lazily initialized on first request
 @lru_cache()
 def get_redactor() -> PIIRedactor:
-    """
-    Cached singleton dependency for PII Redactor.
-    Initializes lazily only on the first request that calls for it.
-    """
+    """Cached singleton dependency for PII Redactor."""
     return PIIRedactor()
 
 
 @lru_cache()
-def get_llm():
-    """
-    Returns an initialized LangChain ChatModel (Gemini or OpenAI).
-    """
-    google_api_key = os.getenv("GOOGLE_API_KEY")
-    if google_api_key:
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        model = os.getenv("GEMINI_CHAT_MODEL", "gemini-2.5-flash")
-        return ChatGoogleGenerativeAI(model=model, google_api_key=google_api_key, temperature=0)
-
-
-    return None
+def get_llama() -> PromptGuard:
+    """Cached singleton dependency for Llama PromptGuard."""
+    return PromptGuard()
 
 
 @lru_cache()
-def get_ranking_pipeline():
-    """
-    Returns the RankingPipeline using ChromaDB and Retriever if available.
-    """
-    try:
-        from vector_store.chroma_db import ChromaDB
-        from vector_store.retriever import Retriever
-        from rag.ranking_pipeline import build_ranking_pipeline
+def get_rag():
+    """Cached singleton dependency for NorthbridgeLCELRAG loaded from disk persistence."""
+    from lcel.chain import NorthbridgeLCELRAG
+    return NorthbridgeLCELRAG.from_stored()
 
-        db = ChromaDB()
-        retriever = Retriever(db)
-        return build_ranking_pipeline(retriever)
-    except Exception as e:
-        logger.warning("Ranking pipeline could not be initialized: %s", e)
-        return None
 
 # Configure HTTPBearer security scheme for Swagger UI
-# This activates the "Authorize" button in Swagger UI (/docs)
 security = HTTPBearer(
     scheme_name="HTTPBearer",
     description="Enter the JWT access token. Swagger UI will automatically prepend 'Bearer ' to the Authorization header.",
@@ -115,7 +91,7 @@ async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> TokenData:
     """
-    Dependency that extracts the Bearer token from the Authorization header,
+    Extracts Bearer token from the Authorization header,
     verifies it using jwt_utils, and returns a validated TokenData object.
     """
     token = credentials.credentials
@@ -133,7 +109,6 @@ async def get_current_user(
             role=payload.get("role"),
             session_id=payload.get("session_id"),
         )
-
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -149,9 +124,7 @@ async def get_current_user(
 
 
 async def require_admin(current_user: TokenData = Depends(get_current_user)) -> TokenData:
-    """
-    Enforces that the authenticated user has the 'admin' role.
-    """
+    """Enforces that the authenticated user has the 'admin' role."""
     if current_user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -172,7 +145,6 @@ async def root():
     tags=["Authentication"],
 )
 async def login(user_credentials: User):
-    # Query user record from SQLite database
     db_user = get_user_by_username(user_credentials.username)
     if not db_user or not verify_password(user_credentials.password, db_user["hashed_password"]):
         raise HTTPException(
@@ -181,9 +153,8 @@ async def login(user_credentials: User):
             headers={"WWW-Authenticate": "Bearer"},
         )
     session_id = str(uuid.uuid4())
-    # Generate JWT access token with claims: 'sub' (username) and 'role'
     access_token = create_access_token(
-        data={"sub": db_user["username"], "role": db_user.get("role", "user"),"session_id": session_id}
+        data={"sub": db_user["username"], "role": db_user.get("role", "user"), "session_id": session_id}
     )
     return Token(access_token=access_token, token_type="bearer", session_id=session_id)
 
@@ -202,14 +173,12 @@ async def register(user_credentials: User):
             detail=f"User '{user_credentials.username}' is already registered in SQLite database.",
         )
 
-    created = create_user(
+    create_user(
         username=user_credentials.username,
         plain_password=user_credentials.password,
         role="user",
     )
-    return {
-        "message": f"User '{user_credentials.username}' registered successfully."
-    }
+    return {"message": f"User '{user_credentials.username}' registered successfully."}
 
 
 @app.post(
@@ -229,14 +198,12 @@ async def register_manager(
             detail=f"User '{user_credentials.username}' is already registered in SQLite database.",
         )
 
-    created = create_user(
+    create_user(
         username=user_credentials.username,
         plain_password=user_credentials.password,
         role="manager",
     )
-    return {
-        "message": f"Manager '{user_credentials.username}' registered successfully."
-    }
+    return {"message": f"Manager '{user_credentials.username}' registered successfully."}
 
 
 @app.get(
@@ -257,43 +224,21 @@ async def ask_question(
     request: AskRequest,
     current_user: TokenData = Depends(get_current_user),
     redactor: PIIRedactor = Depends(get_redactor),
-    llm=Depends(get_llm),
-    ranking_pipeline=Depends(get_ranking_pipeline),
+    llam: PromptGuard = Depends(get_llama),
+    rag=Depends(get_rag),
 ):
-    # 1. Redact PII before any logging or LLM call (F6)
+    # 1. Screen for prompt injections / jailbreaks via Llama Prompt Guard (F7)
+    llam.check_prompt_injection(request.query)
+
+    # 2. Redact PII before logging or passing to downstream LLM / RAG (F6)
     safe_query = redactor.redact(request.query)
 
-    # 2. Retrieve & rank documents using the ranking pipeline (if available)
-    ctx = None
-    if ranking_pipeline:
-        try:
-            ctx = ranking_pipeline.ask(safe_query)
-        except Exception as e:
-            logger.error("Ranking pipeline search failed: %s", e)
-            ctx = None
-
-    # 3. If documents were found but LLM is not configured, fail safely
-    if ctx and hasattr(ctx, "answerable") and ctx.answerable and not llm:
-        return AskResponse(
-            answer="I cannot answer this right now because the LLM service is not configured.",
-            citations=[],
-            effective_date=None,
-            is_superseded_warning=False,
-        )
-
-    # 4. Generate answer via rag.chain.generate_answer
-    result = await generate_answer(
-        question=safe_query,
-        ctx=ctx,
-        llm=llm,
-        timeout_seconds=30,
+    # 3. Invoke LCEL RAG pipeline asynchronously (with Langfuse user & session tracing)
+    response: AskResponse = await rag.aask(
+        safe_query,
+        status_filter="current",
+        user_id=current_user.username,
+        session_id=current_user.session_id,
+        tags=["fastapi", "rm-assistant"],
     )
-
-    # 5. Return the validated response (F1, F3, F5)
-    return AskResponse(
-        answer=result["answer"],
-        citations=result.get("citations", []),
-        effective_date=result.get("effective_date"),
-        is_superseded_warning=result.get("is_superseded_warning", False),
-    )
-
+    return response

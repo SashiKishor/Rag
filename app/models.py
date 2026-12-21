@@ -59,5 +59,6 @@ class Citation(BaseModel):
 class AskResponse(BaseModel):
     answer: str
     citations: List[Citation] = Field(default_factory=list)
+    images: List[dict] = Field(default_factory=list)
     effective_date: Optional[str] = None
     is_superseded_warning: bool = False
